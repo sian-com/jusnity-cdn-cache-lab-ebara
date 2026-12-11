@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVICE = "jusnity-edge-cache-lab"
 VARIANT = "vulnerable-main"
 COOKIE_NAME = "lab_session"
+VISITOR_COOKIE = "lab_visitor"
 LISTEN_PORT = 8000
 
 # 架空の会員（表示項目は 7 つ。生年月は任意登録項目）
@@ -98,7 +99,7 @@ class Handler(BaseHTTPRequestHandler):
     def redirect(self, location: str, headers=()):
         self.send(303, b"", headers=[("Location", location), *headers])
 
-    def session_token(self) -> str | None:
+    def cookie_value(self, name: str) -> str | None:
         raw = self.headers.get("Cookie")
         if not raw:
             return None
@@ -106,8 +107,11 @@ class Handler(BaseHTTPRequestHandler):
             c = SimpleCookie(raw)
         except CookieError:
             return None
-        m = c.get(COOKIE_NAME)
+        m = c.get(name)
         return m.value if m and m.value else None
+
+    def session_token(self) -> str | None:
+        return self.cookie_value(COOKIE_NAME)
 
     def current_member(self):
         tok = self.session_token()
@@ -152,6 +156,8 @@ class Handler(BaseHTTPRequestHandler):
                              headers=[("Cache-Control", PUBLIC_CACHE)])
         if path == "/campaign/2026-vote/":
             return self.campaign_2026()
+        if path == "/recommend/":
+            return self.recommend()
         if path == "/login":
             return self.send(200, page("ログイン", "<h1>ログイン</h1><form method=\"post\" action=\"/login\">"
                                        "<input name=\"member_id\"><input name=\"password\" type=\"password\">"
@@ -176,6 +182,19 @@ class Handler(BaseHTTPRequestHandler):
         # 閲覧のたびにログイン状態を延長しようとして、セッション Cookie を再発行している。
         # しかも Cache-Control を付けていないので、共有キャッシュにとっては「キャッシュしてよい応答」に見える。
         return self.send(200, body, headers=[("Set-Cookie", session_cookie(tok))])
+
+    def recommend(self):
+        # 未ログインでも閲覧者ごとに変わるページ（会員向けの除外一覧には無いパス）。
+        # オリジンは「共有キャッシュに保存しない」ように正しく指示している（private, no-store と Set-Cookie）。
+        # 共有キャッシュ側がこの指示を無視すると、別の閲覧者に同じ本文と Cookie が返る。
+        vid = self.cookie_value(VISITOR_COOKIE)
+        headers = [("Cache-Control", "private, no-store")]
+        if not vid:
+            vid = secrets.token_hex(8)
+            headers.append(("Set-Cookie", f"{VISITOR_COOKIE}={vid}; Path=/; HttpOnly; SameSite=Lax"))
+        body = page("今日のおすすめ", "<h1>今日のおすすめ</h1>"
+                    f"<p class=\"visitor\" data-visitor-id=\"{html.escape(vid)}\">閲覧者番号 {html.escape(vid)} さん向けのおすすめです。</p>")
+        return self.send(200, body, headers=headers)
 
     def mypage(self):
         _, mid = self.current_member()

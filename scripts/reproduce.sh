@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# main（脆弱性のある構成）で、共有キャッシュ経由の会員情報の誤表示と関連する4つの穴を再現する。
+# main（脆弱性のある構成）で、共有キャッシュ経由の会員情報の誤表示と関連する4つの観点の穴を再現する。
 # 期待どおりに再現できなければ終了コード 1 で止まる。
 set -euo pipefail
 
@@ -151,6 +151,37 @@ for marker in "$tok_a" "山田 太郎" "M-0001"; do
   fi
 done
 echo "REPRODUCED [1b]: member A's name, member ID and session token are stored in the shared cache files."
+
+echo "=== [1c] Edge cache layer: the edge ignores the origin's 'private, no-store' and Set-Cookie on a path outside the exclusion list ==="
+python3 - "$RUN" <<'PY2'
+import re, sys
+from labhttp import fail, request
+
+run = sys.argv[1]
+VID_RE = re.compile(r'data-visitor-id="([0-9A-Za-z_-]+)"')
+
+def vid(r):
+    m = VID_RE.search(r.body)
+    return m.group(1) if m else None
+
+# 閲覧者ごとに変わるページ（未ログイン）。オリジンは private, no-store と Set-Cookie を返している
+path = f"/recommend/?ref={run}"
+v1 = request("GET", path)
+v2 = request("GET", path)
+cc = ",".join(v1.all("cache-control")).replace(" ", "").lower().split(",")
+if v1.status != 200 or "no-store" not in cc or not any(x.startswith("lab_visitor=") for x in v1.all("set-cookie")):
+    fail(f"expected origin to mark /recommend/ as private, no-store with Set-Cookie (status={v1.status} cc={cc})")
+if v2.one("x-lab-edge-cache") != "HIT" or not vid(v1) or vid(v1) != vid(v2) or f"lab_visitor={vid(v1)}" not in " ".join(v2.all("set-cookie")):
+    fail(f"expected the 2nd visitor to get the 1st visitor's cached page and Set-Cookie (cache={v2.one('x-lab-edge-cache')!r})")
+
+# Set-Cookie の無い応答（閲覧者 Cookie を持っている人）でも、Cache-Control: private, no-store を無視して保存する
+path2 = f"/recommend/?ref={run}-c"
+w1 = request("GET", path2, cookie_header="lab_visitor=visitorx1")
+w2 = request("GET", path2, cookie_header="lab_visitor=visitory2")
+if w2.one("x-lab-edge-cache") != "HIT" or vid(w2) != "visitorx1":
+    fail(f"expected the cookie-bearing 2nd visitor to get the 1st visitor's cached page (cache={w2.one('x-lab-edge-cache')!r} vid={vid(w2)!r})")
+print("REPRODUCED [1c]: /recommend/ is marked private, no-store by the origin, yet the edge stored it and served visitor 1's page (and cookie) to visitor 2.")
+PY2
 
 echo "=== [2] Origin response layer: campaign page re-issues the session cookie without Cache-Control ==="
 docker compose exec -T app python3 - "$RUN" > "$TMP_DIR/origin.json" <<'PY'
