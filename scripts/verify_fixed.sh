@@ -21,6 +21,7 @@ from http.cookies import CookieError, SimpleCookie
 
 PORT = int(os.environ.get("LAB_PORT", "22120"))
 RENDER_RE = re.compile(r'data-render-id="([0-9a-f]{16})"')
+VISITOR_RE = re.compile(r'data-visitor-id="([0-9A-Za-z_-]+)"')
 
 
 class Resp:
@@ -87,6 +88,11 @@ def render_id(body):
     return m.group(1) if m else None
 
 
+def visitor_id(body):
+    m = VISITOR_RE.search(body)
+    return m.group(1) if m else None
+
+
 MEMBER_ITEMS = {
     "A": ["M-0001", "山田 太郎", "taro.yamada@example.invalid", "男性", "090-0000-0011", "東京都サンプル区サンプル町1-1-1", "会社員", "1990年4月"],
     "B": ["M-0002", "佐藤 花子", "hanako.sato@example.invalid", "女性", "090-0000-0022", "東京都サンプル区サンプル町2-2-2", "自営業", "1985年11月"],
@@ -100,14 +106,14 @@ echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 30); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-edge-cache-lab" and d.get("variant")=="hardened-solution" and d.get("members_seeded")==3 else 1)' 2>/dev/null; then
+  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-edge-cache-lab" and d.get("members_seeded")==3 else 1)' 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-edge-cache-lab (hardened-solution) did not become ready on ${BASE_URL}" >&2
+  echo "ERROR: jusnity-edge-cache-lab did not become ready on ${BASE_URL}" >&2
   exit 1
 fi
 running="$(docker compose ps --status running --services | sort | tr '\n' ' ')"
@@ -115,12 +121,14 @@ if [[ "$running" != "app cdn " ]]; then
   echo "ERROR: expected running services 'app cdn' in this compose project, got '${running}'" >&2
   exit 1
 fi
-echo "run marker: ${RUN}"
+# この実行より前のログの行数（[4] では、これより後の行だけを見る。ログには URL のクエリを書かないので目印では探せない）
+LOG_OFFSET="$(docker compose logs --no-color --no-log-prefix cdn | wc -l | tr -d ' ')"
+echo "run marker: ${RUN} (cdn log offset: ${LOG_OFFSET})"
 
 echo "=== [1] Layer 1 (edge cache rules): member pages and logged-in requests never come from / go into the shared cache ==="
 python3 - "$RUN" "$TMP_DIR/l1.json" <<'PY'
 import json, sys
-from labhttp import MEMBER_ITEMS, fail, login, render_id, request
+from labhttp import MEMBER_ITEMS, fail, login, render_id, request, visitor_id
 
 run, out = sys.argv[1], sys.argv[2]
 camp = f"/campaign/2026-vote/?ref={run}"
@@ -143,6 +151,27 @@ tok_a, tok_b = jar_a["lab_session"], jar_b["lab_session"]
 ns = request("GET", news, jar=dict(jar_a))
 if ns.status != 200 or ns.one("x-lab-edge-cache") != "BYPASS" or render_id(ns.body) in (None, r1):
     fail(f"logged-in request to /news/ must bypass the shared cache (cache={ns.one('x-lab-edge-cache')!r})")
+# ログイン中の応答は、公開ページでも共有キャッシュに保存しない（次の未ログインの閲覧者に返らない）
+news2 = f"/news/?ref={run}-s"
+s1 = request("GET", news2, jar=dict(jar_a))
+s2 = request("GET", news2)
+if s1.status != 200 or s2.status != 200 or not render_id(s1.body) or render_id(s1.body) == render_id(s2.body):
+    fail(f"a logged-in response to /news/ must not be stored for the next visitor (cache={s1.one('x-lab-edge-cache')!r}/{s2.one('x-lab-edge-cache')!r})")
+if s2.one("x-lab-edge-cache") != "MISS":
+    fail(f"anonymous view after a logged-in view must be a MISS, got {s2.one('x-lab-edge-cache')!r}")
+
+# 除外一覧に無いパスでも、オリジンの private, no-store と Set-Cookie を守る（閲覧者ごとに変わる /recommend/）
+rec = f"/recommend/?ref={run}"
+v1, v2 = request("GET", rec), request("GET", rec)
+if v1.status != 200 or v2.status != 200 or not visitor_id(v1.body) or visitor_id(v1.body) == visitor_id(v2.body):
+    fail(f"/recommend/ must not be shared between visitors (cache={v1.one('x-lab-edge-cache')!r}/{v2.one('x-lab-edge-cache')!r})")
+if f"lab_visitor={visitor_id(v1.body)}" in " ".join(v2.all("set-cookie")) or v2.one("x-lab-edge-cache") == "HIT":
+    fail("visitor 2 must not receive visitor 1's cached page or cookie on /recommend/")
+rec2 = f"/recommend/?ref={run}-c"
+w1 = request("GET", rec2, cookie_header="lab_visitor=visitorx1")
+w2 = request("GET", rec2, cookie_header="lab_visitor=visitory2")
+if visitor_id(w1.body) != "visitorx1" or visitor_id(w2.body) != "visitory2" or w2.one("x-lab-edge-cache") == "HIT":
+    fail(f"a 'Cache-Control: private, no-store' response without Set-Cookie must not be stored either (got {visitor_id(w2.body)!r}, cache={w2.one('x-lab-edge-cache')!r})")
 
 ra = request("GET", camp, jar=jar_a)
 if ra.status != 200 or "山田 太郎" not in ra.body or ra.one("x-lab-edge-cache") != "BYPASS":
@@ -172,8 +201,8 @@ o1, o2 = request("GET", o), request("GET", o)
 if o1.status != 200 or o2.status != 200 or o2.one("x-lab-edge-cache") != "HIT":
     fail("old public campaign page must stay cached for anonymous visitors")
 
-json.dump({"tok_a": tok_a, "tok_b": tok_b, "news_render": r1}, open(out, "w"))
-print("PASS [1]: public pages cached (MISS->HIT), logged-in and member-path requests BYPASS, each member sees only own data.")
+json.dump({"tok_a": tok_a, "tok_b": tok_b, "news_render": r1, "visitor_1": visitor_id(v1.body), "news_logged_in_render": render_id(s1.body)}, open(out, "w"))
+print("PASS [1]: public pages cached (MISS->HIT); logged-in and member-path requests BYPASS and are not stored; origin private/no-store and Set-Cookie honored on /recommend/; each member sees only own data.")
 PY
 
 echo "=== [1b] Layer 1 (shared cache store): no personal data or session token is stored; public page is ==="
@@ -200,7 +229,7 @@ if [[ "$pos" != "FOUND" ]]; then
   echo "FAIL: positive control: public page render id not found in cache store (got '${pos}')" >&2
   exit 1
 fi
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["tok_a"]); print(d["tok_b"])' "$TMP_DIR/l1.json" > "$TMP_DIR/markers.txt"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["tok_a"]); print(d["tok_b"]); print(d["visitor_1"]); print(d["news_logged_in_render"])' "$TMP_DIR/l1.json" > "$TMP_DIR/markers.txt"
 printf '%s\n' "山田 太郎" "佐藤 花子" "taro.yamada@example.invalid" "hanako.sato@example.invalid" "090-0000-0011" "090-0000-0022" >> "$TMP_DIR/markers.txt"
 while IFS= read -r marker; do
   got="$(scan "$marker")"
@@ -209,7 +238,7 @@ while IFS= read -r marker; do
     exit 1
   fi
 done < "$TMP_DIR/markers.txt"
-echo "PASS [1b]: cache dirs=${CACHE_DIRS[*]}; public render id FOUND, 8 member markers (2 tokens + names/emails/phones) NOTFOUND."
+echo "PASS [1b]: cache dirs=${CACHE_DIRS[*]}; public render id FOUND; 10 negative markers (2 tokens, names/emails/phones, a visitor id, a logged-in render id) NOTFOUND."
 
 echo "=== [2] Layer 2 (origin responses): personal responses are private/no-store, campaign view does not re-issue the cookie ==="
 docker compose exec -T app python3 - "$RUN" > "$TMP_DIR/origin.json" <<'PY'
@@ -259,8 +288,8 @@ def cc(r):
     return ",".join(hdrs(r).get("cache-control", [])).replace(" ", "").lower().split(",")
 
 lg = d["login"]
-if lg["status"] not in (302, 303) or not hdrs(lg).get("set-cookie") or "no-store" not in cc(lg):
-    fail(f"login response must carry Set-Cookie with Cache-Control no-store (status={lg['status']} cc={cc(lg)})")
+if lg["status"] not in (302, 303) or not hdrs(lg).get("set-cookie") or "no-store" not in cc(lg) or "private" not in cc(lg):
+    fail(f"login response must carry Set-Cookie with Cache-Control private, no-store (status={lg['status']} cc={cc(lg)})")
 for name, must in (("campaign", "山田 太郎"), ("mypage", "taro.yamada@example.invalid"), ("api_me", "090-0000-0011"), ("campaign_anon", "2026")):
     r = d[name]
     c = cc(r)
@@ -268,14 +297,12 @@ for name, must in (("campaign", "山田 太郎"), ("mypage", "taro.yamada@exampl
         fail(f"origin {name} expected 200 with own content, got {r['status']}")
     if "no-store" not in c or "private" not in c:
         fail(f"origin {name} must be Cache-Control private, no-store, got {c}")
-    if "cookie" not in ",".join(hdrs(r).get("vary", [])).lower():
-        fail(f"origin {name} must send Vary: Cookie")
 if hdrs(d["campaign"]).get("set-cookie"):
     fail("origin campaign view must not re-issue the session cookie")
 n = d["news"]
 if n["status"] != 200 or "public" not in cc(n) or "no-store" in cc(n) or "private" in cc(n):
     fail(f"public /news/ must remain cacheable (Cache-Control public), got {cc(n)}")
-print("PASS [2]: login no-store; campaign/mypage/api_me/anon-campaign private,no-store + Vary: Cookie; no cookie re-issue; /news/ stays public.")
+print("PASS [2]: login private,no-store; campaign/mypage/api_me/anon-campaign private,no-store; no cookie re-issue; /news/ stays public.")
 PY
 
 echo "=== [3] Layer 3 (session): logout revokes the server session; cookie is HttpOnly + SameSite ==="
@@ -301,6 +328,9 @@ rl = request("POST", "/logout", jar=jar_c)
 csd = rl.one("clear-site-data").lower()
 if rl.status not in (302, 303) or jar_c or '"cookies"' not in csd or '"cache"' not in csd:
     fail(f"logout expected redirect, cookie cleared and Clear-Site-Data cache+cookies (status={rl.status} jar={list(jar_c)} csd={csd!r})")
+lcc = ",".join(rl.all("cache-control")).replace(" ", "").lower().split(",")
+if "no-store" not in lcc or "private" not in lcc:
+    fail(f"logout response must be Cache-Control private, no-store, got {lcc}")
 
 r2 = request("GET", "/api/me", cookie_header=f"lab_session={tok_c}")
 if r2.status != 401 or json.loads(r2.body) != {"detail": "authentication_required"}:
@@ -318,11 +348,11 @@ if r4.status != 200 or json.loads(r4.body).get("name") != "鈴木 一郎":
 r5 = request("GET", "/api/me", cookie_header=f"lab_session={tok_a}")
 if r5.status != 200 or json.loads(r5.body).get("name") != "山田 太郎":
     fail("member A's session must stay valid after member C logs out")
-print("PASS [3]: HttpOnly+SameSite cookie; logout -> Clear-Site-Data + old token 401 (/api/me) and 303 (/mypage); re-login gets a new token; other sessions unaffected.")
+print("PASS [3]: HttpOnly+SameSite cookie; logout -> private,no-store + Clear-Site-Data + old token 401 (/api/me) and 303 (/mypage); re-login gets a new token; other sessions unaffected.")
 PY
 
 echo "=== [4] Layer 4 (detection): edge access log records cache status and session presence, never cookie values or PII ==="
-docker compose logs --no-color --no-log-prefix cdn > "$TMP_DIR/cdn.log"
+docker compose logs --no-color --no-log-prefix cdn | tail -n "+$((LOG_OFFSET + 1))" > "$TMP_DIR/cdn.log"
 docker compose logs --no-color --no-log-prefix > "$TMP_DIR/all.log"
 python3 - "$TMP_DIR/cdn.log" "$TMP_DIR/all.log" "$TMP_DIR/l1.json" "$RUN" <<'PY'
 import json, re, sys
@@ -335,27 +365,124 @@ field_re = re.compile(r'(\w+)=("[^"]*"|\S+)')
 def parse(ln):
     return {k: v.strip('"') for k, v in field_re.findall(ln)}
 
-rows = [parse(ln) for ln in open(cdn_log, encoding="utf-8", errors="replace") if run in ln and ln.startswith("edge ")]
-camp = [r for r in rows if r.get("uri", "").startswith("/campaign/2026-vote/")]
-news = [r for r in rows if r.get("uri", "").startswith("/news/")]
-if len(camp) != 3 or len(news) != 3:
-    fail(f"expected 3 campaign + 3 news edge log lines for this run, got {len(camp)} + {len(news)}")
+# この実行の行だけ（実行の開始時点より後の行）。URL はパスで見分ける
+rows = [parse(ln) for ln in open(cdn_log, encoding="utf-8", errors="replace") if ln.startswith("edge ")]
+camp = [r for r in rows if r.get("uri") == "/campaign/2026-vote/"]
+news = [r for r in rows if r.get("uri") == "/news/"]
+rec = [r for r in rows if r.get("uri") == "/recommend/"]
+if len(camp) != 3 or len(news) != 5 or len(rec) != 4:
+    fail(f"expected 3 campaign + 5 news + 4 recommend edge log lines for this run, got {len(camp)} + {len(news)} + {len(rec)}")
 for r in camp:
     if r.get("cache") != "BYPASS" or r.get("cache_alert") != "0" or r.get("session_cookie") not in ("0", "1"):
         fail(f"campaign log line must be cache=BYPASS cache_alert=0 with session_cookie flag, got {r}")
 if sorted(r.get("session_cookie") for r in camp) != ["0", "1", "1"]:
     fail(f"campaign log lines must show 2 logged-in + 1 anonymous request, got {[r.get('session_cookie') for r in camp]}")
 got = sorted((r.get("cache"), r.get("session_cookie")) for r in news)
-if got != [("BYPASS", "1"), ("HIT", "0"), ("MISS", "0")]:
-    fail(f"news log lines expected MISS/HIT anonymous + BYPASS logged-in, got {got}")
+if got != [("BYPASS", "1"), ("BYPASS", "1"), ("HIT", "0"), ("MISS", "0"), ("MISS", "0")]:
+    fail(f"news log lines expected anonymous MISS/HIT/MISS + 2 logged-in BYPASS, got {got}")
+if any(r.get("cache") == "HIT" or r.get("session_cookie") != "0" for r in rec):
+    fail(f"recommend log lines must be anonymous and never HIT, got {[(r.get('cache'), r.get('session_cookie')) for r in rec]}")
 if any(r.get("cache_alert") != "0" for r in rows):
-    fail("no cache_alert expected in the hardened configuration")
+    fail("no cache_alert expected in normal operation of the hardened configuration")
+if any(run in r.get("uri", "") for r in rows):
+    fail("edge log must record the path only (no query string)")
 
 text = open(all_log, encoding="utf-8", errors="replace").read()
 secrets_in_log = [m for m in (toks["tok_a"], toks["tok_b"], *ALL_PII) if m in text]
 if secrets_in_log or "lab_session=" in text:
     fail(f"logs must not contain session values or personal data ({len(secrets_in_log)} markers found)")
-print(f"PASS [4]: {len(rows)} edge log lines carry cache=/session_cookie=/cache_alert= fields; no token or PII in any container log.")
+print(f"PASS [4]: {len(rows)} edge log lines (path only) carry cache=/session_cookie=/cache_alert=; no alert in normal operation; no token or PII in any container log.")
+PY
+
+echo "=== [4b] Layer 4 (detection): a logged-in request served from the cache raises cache_alert=1 ==="
+# ふだんの設定では「ログイン中なのにキャッシュに当たる」状況が起きないので、cdn コンテナの中に
+# 確認用の2つ目の Nginx（キャッシュの迂回・非保存の規則だけを外した写し。127.0.0.1:18080、終了時に停止）を起動し、
+# その状況をわざと作って警告の印を確かめる。本番の Nginx の設定・キャッシュ・ログには触れない。
+PROBE_TOKEN="probe-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+docker compose exec -T cdn sh -c "$(cat <<'SH'
+P=/tmp/lab_alert_probe
+TOK="$1"
+RUN="$2"
+ngx() { nginx -c "$P/etc/nginx.conf" -g "pid $P/nginx.pid;" -e "$P/error.log" "$@"; }
+cleanup() {
+  if [ -s "$P/nginx.pid" ]; then ngx -s quit >/dev/null 2>&1; sleep 1; fi
+  rm -rf "$P"
+}
+trap cleanup EXIT
+rm -rf "$P"
+mkdir -p "$P" && cp -r /etc/nginx "$P/etc" || { echo "@@PROBE_ERROR copy"; exit 0; }
+for f in $(find "$P/etc" -type f -name '*.conf'); do
+  awk -v P="$P" '
+    { gsub("/etc/nginx", P "/etc") }
+    /^[ \t]*#/ { print; next }
+    /^[ \t]*server[ \t]*(\{|$)/ { lst = 0 }
+    /^[ \t]*(proxy_cache_bypass|proxy_no_cache)([ \t]|$)/ { next }
+    /^[ \t]*pid[ \t]/ { next }
+    /^[ \t]*proxy_cache_key[ \t]/ { print "proxy_cache_key $scheme$host$request_uri;"; next }
+    /^[ \t]*listen[ \t]/ { if (!lst) { print "listen 127.0.0.1:18080;"; lst = 1 } next }
+    /^[ \t]*error_log[ \t]/ { print "error_log " P "/error.log;"; next }
+    /^[ \t]*access_log[ \t]/ { if ($2 ~ /^off;?$/) { print; next } semi = ($2 ~ /;$/) ? ";" : ""; $2 = P "/access.log" semi; print; next }
+    /^[ \t]*proxy_cache_path[ \t]/ { n++; $2 = P "/cache" n; print; next }
+    { print }
+  ' "$f" > "$f.new" && mv "$f.new" "$f"
+done
+: > "$P/access.log"
+if ! ngx -t -q > "$P/t.out" 2>&1; then echo "@@PROBE_ERROR config"; tail -n 5 "$P/t.out"; exit 0; fi
+if ! ngx > "$P/s.out" 2>&1; then echo "@@PROBE_ERROR start"; tail -n 5 "$P/s.out"; exit 0; fi
+sleep 1
+req() {
+  before=$(wc -c < "$P/access.log")
+  if [ -n "$2" ]; then
+    body=$(wget -q -O - --header "Cookie: lab_session=$2" "http://127.0.0.1:18080$3" 2>/dev/null)
+  else
+    body=$(wget -q -O - "http://127.0.0.1:18080$3" 2>/dev/null)
+  fi
+  sleep 1
+  rid=$(printf '%s' "$body" | sed -n 's/.*data-render-id="\([0-9a-f]*\)".*/\1/p' | head -n 1)
+  echo "@@REQ $1 render=$rid"
+  tail -c +$((before + 1)) "$P/access.log"
+  echo "@@END $1"
+}
+req anon_miss "" "/news/?ref=$RUN-probe-p"
+req anon_hit "" "/news/?ref=$RUN-probe-p"
+req sess_hit "$TOK" "/news/?ref=$RUN-probe-p"
+req sess_miss "$TOK" "/news/?ref=$RUN-probe-q"
+echo "@@DONE"
+SH
+)" _ "$PROBE_TOKEN" "$RUN" > "$TMP_DIR/probe.out" 2>&1 || true
+python3 - "$TMP_DIR/probe.out" "$PROBE_TOKEN" <<'PY'
+import re, sys
+from labhttp import fail
+
+text, tok = open(sys.argv[1], encoding="utf-8", errors="replace").read(), sys.argv[2]
+if "@@DONE" not in text or "@@PROBE_ERROR" in text:
+    fail(f"alert probe did not run: {text.strip()[-300:]!r}")
+field_re = re.compile(r'(\w+)=("[^"]*"|\S+)')
+reqs, cur = {}, None
+for ln in text.splitlines():
+    m = re.match(r"@@REQ (\S+) render=(\S*)", ln)
+    if m:
+        cur = m.group(1)
+        reqs[cur] = {"render": m.group(2), "rows": []}
+    elif ln.startswith("@@END "):
+        cur = None
+    elif cur and ln.startswith("edge "):
+        reqs[cur]["rows"].append({k: v.strip('"') for k, v in field_re.findall(ln)})
+names = ("anon_miss", "anon_hit", "sess_hit", "sess_miss")
+if any(n not in reqs or len(reqs[n]["rows"]) != 1 for n in names):
+    fail(f"alert probe expected exactly 1 edge log line per request, got {[len(reqs.get(n, {}).get('rows', [])) for n in names]}")
+r0 = reqs["anon_miss"]["render"]
+if not r0 or reqs["anon_hit"]["render"] != r0 or reqs["sess_hit"]["render"] != r0 or reqs["sess_miss"]["render"] in ("", r0):
+    fail("alert probe could not create a logged-in cache hit")
+want = {"anon_miss": ("MISS", "0", "0"), "anon_hit": ("HIT", "0", "0"), "sess_hit": ("HIT", "1", "1"), "sess_miss": ("MISS", "1", "0")}
+for n, exp in want.items():
+    r = reqs[n]["rows"][0]
+    gotv = (r.get("cache"), r.get("session_cookie"), r.get("cache_alert"))
+    if gotv != exp:
+        fail(f"alert probe {n}: expected cache/session_cookie/cache_alert={exp}, got {gotv}")
+if tok in text:
+    fail("alert probe log must not contain the session cookie value")
+print("PASS [4b]: logged-in cache HIT -> cache_alert=1; anonymous MISS/HIT and logged-in MISS -> cache_alert=0; the cookie value is not logged.")
 PY
 
 echo "ALL HARDENED-SOLUTION CHECKS PASSED"

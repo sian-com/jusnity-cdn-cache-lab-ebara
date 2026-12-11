@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 SERVICE = "jusnity-edge-cache-lab"
 VARIANT = "hardened-solution"
 COOKIE_NAME = "lab_session"
+VISITOR_COOKIE = "lab_visitor"
 LISTEN_PORT = 8000
 
 # 架空の会員（表示項目は 7 つ。生年月は任意登録項目）
@@ -59,7 +60,8 @@ LOCK = threading.Lock()
 PUBLIC_CACHE = "public, max-age=300"
 # [応答層] 会員ごとに変わる応答は、共有キャッシュにもブラウザのキャッシュにも保存させない
 PERSONAL_HEADERS = (("Cache-Control", "private, no-store"), ("Vary", "Cookie"))
-NO_STORE = (("Cache-Control", "no-store"),)
+# [応答層] ログイン・ログアウトの応答（Set-Cookie を含む）も保存させない
+AUTH_NO_STORE = (("Cache-Control", "private, no-store"),)
 
 
 def page(title: str, body: str) -> bytes:
@@ -103,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
     def redirect(self, location: str, headers=()):
         self.send(303, b"", headers=[("Location", location), *headers])
 
-    def session_token(self) -> str | None:
+    def cookie_value(self, name: str) -> str | None:
         raw = self.headers.get("Cookie")
         if not raw:
             return None
@@ -111,8 +113,11 @@ class Handler(BaseHTTPRequestHandler):
             c = SimpleCookie(raw)
         except CookieError:
             return None
-        m = c.get(COOKIE_NAME)
+        m = c.get(name)
         return m.value if m and m.value else None
+
+    def session_token(self) -> str | None:
+        return self.cookie_value(COOKIE_NAME)
 
     def current_member(self):
         tok = self.session_token()
@@ -157,6 +162,8 @@ class Handler(BaseHTTPRequestHandler):
                              headers=[("Cache-Control", PUBLIC_CACHE)])
         if path == "/campaign/2026-vote/":
             return self.campaign_2026()
+        if path == "/recommend/":
+            return self.recommend()
         if path == "/login":
             return self.send(200, page("ログイン", "<h1>ログイン</h1><form method=\"post\" action=\"/login\">"
                                        "<input name=\"member_id\"><input name=\"password\" type=\"password\">"
@@ -179,6 +186,19 @@ class Handler(BaseHTTPRequestHandler):
                     "<p>A派・B派のどちらかに投票してください。</p>")
         # [応答層] 閲覧ではセッション Cookie を再発行しない。会員ごとの応答として private, no-store を付ける
         return self.send(200, body, headers=PERSONAL_HEADERS)
+
+    def recommend(self):
+        # 未ログインでも閲覧者ごとに変わるページ（会員向けの除外一覧には無いパス）。main と同じ実装。
+        # オリジンは「共有キャッシュに保存しない」ように指示している（private, no-store と Set-Cookie）。
+        # [構成層] solution の共有キャッシュはこの指示を無視しないので、別の閲覧者に同じ本文が返らない。
+        vid = self.cookie_value(VISITOR_COOKIE)
+        headers = [("Cache-Control", "private, no-store")]
+        if not vid:
+            vid = secrets.token_hex(8)
+            headers.append(("Set-Cookie", f"{VISITOR_COOKIE}={vid}; Path=/; HttpOnly; SameSite=Lax"))
+        body = page("今日のおすすめ", "<h1>今日のおすすめ</h1>"
+                    f"<p class=\"visitor\" data-visitor-id=\"{html.escape(vid)}\">閲覧者番号 {html.escape(vid)} さん向けのおすすめです。</p>")
+        return self.send(200, body, headers=headers)
 
     def mypage(self):
         _, mid = self.current_member()
@@ -217,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 SESSIONS[tok] = mid
             # [応答層] Set-Cookie を含む応答は保存させない
-            return self.redirect("/mypage", headers=[("Set-Cookie", session_cookie(tok)), *NO_STORE])
+            return self.redirect("/mypage", headers=[("Set-Cookie", session_cookie(tok)), *AUTH_NO_STORE])
         if path == "/logout":
             # [セッション層] サーバー側のセッションを失効させ、ブラウザ側の Cookie とキャッシュも消させる
             tok = self.session_token()
@@ -226,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                     SESSIONS.pop(tok, None)
             return self.redirect("/", headers=[("Set-Cookie", expired_cookie()),
                                                ("Clear-Site-Data", '"cache", "cookies", "storage"'),
-                                               *NO_STORE])
+                                               *AUTH_NO_STORE])
         return self.send(404, page("見つかりません", "<h1>404</h1>"), headers=[("Cache-Control", "no-store")])
 
     def log_message(self, fmt, *args):
