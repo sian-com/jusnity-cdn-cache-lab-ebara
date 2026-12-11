@@ -143,14 +143,14 @@ PY
 
 echo "=== [1b] Shared cache store contains member A's personal data and session token ==="
 tok_a="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tok_a"])' "$TMP_DIR/tokens.json")"
-for marker in "$tok_a" "山田 太郎" "taro.yamada@example.invalid"; do
+for marker in "$tok_a" "山田 太郎" "M-0001"; do
   found="$(docker compose exec -T cdn sh -c 'if grep -rqF -e "$1" /var/cache/nginx/lab_edge; then echo FOUND; else r=$?; if [ "$r" -eq 1 ]; then echo NOTFOUND; else echo "ERR$r"; fi; fi' _ "$marker")"
   if [[ "$found" != "FOUND" ]]; then
     echo "FAIL: expected marker in shared cache store, got '${found}'" >&2
     exit 1
   fi
 done
-echo "REPRODUCED [1b]: member A's name, email and session token are stored in the shared cache files."
+echo "REPRODUCED [1b]: member A's name, member ID and session token are stored in the shared cache files."
 
 echo "=== [2] Origin response layer: campaign page re-issues the session cookie without Cache-Control ==="
 docker compose exec -T app python3 - "$RUN" > "$TMP_DIR/origin.json" <<'PY'
