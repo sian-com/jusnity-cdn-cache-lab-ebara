@@ -21,6 +21,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2)"]
       interval: 2s
@@ -41,14 +43,18 @@ services:
       - /tmp
     cap_drop:
       - ALL
-    # nginx の親プロセスがワーカーを nginx ユーザーで動かし、キャッシュの置き場所を用意するのに要る分だけ戻す
+    # nginx の親プロセスがワーカーを nginx ユーザーで動かし、キャッシュの置き場所を用意するのに要る分だけ戻す。
+    # DAC_READ_SEARCH は、検証スクリプト（docker compose exec）が nginx ユーザーの持ち物のキャッシュの保存ファイルを
+    # 読むためのもの（読み取りだけ。書き込みの権限を越える DAC_OVERRIDE は付けない）
     cap_add:
       - CHOWN
       - SETUID
       - SETGID
-      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
     security_opt:
       - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
     depends_on:
       app:
         condition: service_healthy

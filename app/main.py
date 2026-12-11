@@ -249,9 +249,11 @@ class Handler(BaseHTTPRequestHandler):
                                                *AUTH_NO_STORE])
         return self.send(404, page("見つかりません", "<h1>404</h1>"), headers=[("Cache-Control", "no-store")])
 
-    def log_message(self, fmt, *args):
-        # リクエスト行だけを記録する（Cookie や本文は書かない）
-        super().log_message(fmt, *args)
+    def log_request(self, code="-", size="-"):
+        # [運用・検知層] メソッドとパスだけを記録する（URL のクエリ・Cookie・本文は書かない。
+        # クエリに個人情報が載る作りでも、共有キャッシュのログと同じくオリジンのログにも残さないため）
+        code = getattr(code, "value", code)
+        self.log_message('"%s %s" %s %s', self.command, urlsplit(self.path).path, code, size)
 
 
 def main():

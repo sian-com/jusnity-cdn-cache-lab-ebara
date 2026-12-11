@@ -370,18 +370,26 @@ rows = [parse(ln) for ln in open(cdn_log, encoding="utf-8", errors="replace") if
 camp = [r for r in rows if r.get("uri") == "/campaign/2026-vote/"]
 news = [r for r in rows if r.get("uri") == "/news/"]
 rec = [r for r in rows if r.get("uri") == "/recommend/"]
-if len(camp) != 3 or len(news) != 5 or len(rec) != 4:
-    fail(f"expected 3 campaign + 5 news + 4 recommend edge log lines for this run, got {len(camp)} + {len(news)} + {len(rec)}")
+# この実行の要求に対応する行が「含まれているか」で確かめる（ブラウザなど別のアクセスの行が混ざっても誤って落ちない）
+from collections import Counter
+
+def missing(rows_, want):
+    return Counter(want) - Counter(rows_)
+
+if len(camp) < 3 or len(news) < 5 or len(rec) < 4:
+    fail(f"expected at least 3 campaign + 5 news + 4 recommend edge log lines for this run, got {len(camp)} + {len(news)} + {len(rec)}")
 for r in camp:
     if r.get("cache") != "BYPASS" or r.get("cache_alert") != "0" or r.get("session_cookie") not in ("0", "1"):
         fail(f"campaign log line must be cache=BYPASS cache_alert=0 with session_cookie flag, got {r}")
-if sorted(r.get("session_cookie") for r in camp) != ["0", "1", "1"]:
-    fail(f"campaign log lines must show 2 logged-in + 1 anonymous request, got {[r.get('session_cookie') for r in camp]}")
-got = sorted((r.get("cache"), r.get("session_cookie")) for r in news)
-if got != [("BYPASS", "1"), ("BYPASS", "1"), ("HIT", "0"), ("MISS", "0"), ("MISS", "0")]:
-    fail(f"news log lines expected anonymous MISS/HIT/MISS + 2 logged-in BYPASS, got {got}")
-if any(r.get("cache") == "HIT" or r.get("session_cookie") != "0" for r in rec):
-    fail(f"recommend log lines must be anonymous and never HIT, got {[(r.get('cache'), r.get('session_cookie')) for r in rec]}")
+if missing([r.get("session_cookie") for r in camp], ["0", "1", "1"]):
+    fail(f"campaign log lines must include 2 logged-in + 1 anonymous request, got {[r.get('session_cookie') for r in camp]}")
+got = [(r.get("cache"), r.get("session_cookie")) for r in news]
+if missing(got, [("BYPASS", "1"), ("BYPASS", "1"), ("HIT", "0"), ("MISS", "0"), ("MISS", "0")]):
+    fail(f"news log lines must include anonymous MISS/HIT/MISS + 2 logged-in BYPASS, got {sorted(got)}")
+if any(r.get("session_cookie") == "1" and r.get("cache") != "BYPASS" for r in news):
+    fail(f"logged-in news requests must always bypass the shared cache, got {sorted(got)}")
+if any(r.get("cache") == "HIT" for r in rec):
+    fail(f"recommend log lines must never be HIT, got {[(r.get('cache'), r.get('session_cookie')) for r in rec]}")
 if any(r.get("cache_alert") != "0" for r in rows):
     fail("no cache_alert expected in normal operation of the hardened configuration")
 if any(run in r.get("uri", "") for r in rows):
@@ -396,7 +404,8 @@ PY
 
 echo "=== [4b] Layer 4 (detection): a logged-in request served from the cache raises cache_alert=1 ==="
 # ふだんの設定では「ログイン中なのにキャッシュに当たる」状況が起きないので、cdn コンテナの中に
-# 確認用の2つ目の Nginx（キャッシュの迂回・非保存の規則だけを外した写し。127.0.0.1:18080、終了時に停止）を起動し、
+# 確認用の2つ目の Nginx（キャッシュの迂回・非保存の規則をすべて外し、キャッシュキーを URL だけにした写し。
+# 127.0.0.1:18080、終了時に停止）を起動し、
 # その状況をわざと作って警告の印を確かめる。本番の Nginx の設定・キャッシュ・ログには触れない。
 PROBE_TOKEN="probe-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 docker compose exec -T cdn sh -c "$(cat <<'SH'
