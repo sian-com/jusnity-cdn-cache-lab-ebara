@@ -3,7 +3,7 @@
 
 - 標準ライブラリだけで動く（pip 不要）。
 - 会員データはすべて架空（氏名・住所・電話・メールは見本の値）。
-- このブランチ（main）は「脆弱性のある構成」。直し方は README を参照。
+- このブランチ（solution）は多層の修正を入れた構成。検証は scripts/verify_fixed.sh。
 """
 import html
 import json
@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 SERVICE = "jusnity-edge-cache-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 COOKIE_NAME = "lab_session"
 LISTEN_PORT = 8000
 
@@ -57,6 +57,9 @@ SESSIONS: dict[str, str] = {}
 LOCK = threading.Lock()
 
 PUBLIC_CACHE = "public, max-age=300"
+# [応答層] 会員ごとに変わる応答は、共有キャッシュにもブラウザのキャッシュにも保存させない
+PERSONAL_HEADERS = (("Cache-Control", "private, no-store"), ("Vary", "Cookie"))
+NO_STORE = (("Cache-Control", "no-store"),)
 
 
 def page(title: str, body: str) -> bytes:
@@ -70,12 +73,14 @@ def page(title: str, body: str) -> bytes:
     ).encode("utf-8")
 
 
+# [セッション層] スクリプトから読めず、別サイトからの遷移では送られにくい Cookie にする
+# （Secure は HTTPS が前提。127.0.0.1 の HTTP で動く教材なので付けない）
 def session_cookie(token: str) -> str:
-    return f"{COOKIE_NAME}={token}; Path=/"
+    return f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax"
 
 
 def expired_cookie() -> str:
-    return f"{COOKIE_NAME}=; Path=/; Max-Age=0"
+    return f"{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -167,20 +172,18 @@ class Handler(BaseHTTPRequestHandler):
         tok, mid = self.current_member()
         if not mid:
             return self.send(200, page("2026投票キャンペーン", "<h1>2026投票キャンペーン</h1>"
-                                       "<p>ログインすると投票できます。</p>"))
+                                       "<p>ログインすると投票できます。</p>"), headers=PERSONAL_HEADERS)
         m = MEMBERS[mid]
         body = page("2026投票キャンペーン", "<h1>2026投票キャンペーン</h1>"
                     f"<p class=\"member\">ログイン中：{html.escape(m['name'])} さん（会員番号 {mid}）</p>"
                     "<p>A派・B派のどちらかに投票してください。</p>")
-        # 新しく公開したページの不備（教材用の仮定）：
-        # 閲覧のたびにログイン状態を延長しようとして、セッション Cookie を再発行している。
-        # しかも Cache-Control を付けていないので、共有キャッシュにとっては「キャッシュしてよい応答」に見える。
-        return self.send(200, body, headers=[("Set-Cookie", session_cookie(tok))])
+        # [応答層] 閲覧ではセッション Cookie を再発行しない。会員ごとの応答として private, no-store を付ける
+        return self.send(200, body, headers=PERSONAL_HEADERS)
 
     def mypage(self):
         _, mid = self.current_member()
         if not mid:
-            return self.redirect("/login", headers=[("Cache-Control", "no-store")])
+            return self.redirect("/login", headers=PERSONAL_HEADERS)
         m = MEMBERS[mid]
         rows = [
             ("会員番号", mid), ("お名前", m["name"]), ("メールアドレス", m["email"]), ("性別", m["gender"]),
@@ -190,15 +193,15 @@ class Handler(BaseHTTPRequestHandler):
         trs = "".join(f"<tr><th>{html.escape(k)}</th><td>{html.escape(v)}</td></tr>" for k, v in rows)
         body = page("マイページ", f"<h1>マイページ（会員情報）</h1><table>{trs}</table>"
                     "<form method=\"post\" action=\"/logout\"><button>ログアウト</button></form>")
-        return self.send(200, body, headers=[("Cache-Control", "no-store")])
+        return self.send(200, body, headers=PERSONAL_HEADERS)
 
     def api_me(self):
         _, mid = self.current_member()
         if not mid:
-            return self.send_json(401, {"detail": "authentication_required"}, headers=[("Cache-Control", "no-store")])
+            return self.send_json(401, {"detail": "authentication_required"}, headers=PERSONAL_HEADERS)
         m = MEMBERS[mid]
         return self.send_json(200, {"member_id": mid, **{k: v for k, v in m.items() if k != "password"}},
-                              headers=[("Cache-Control", "no-store")])
+                              headers=PERSONAL_HEADERS)
 
     # --- POST ---------------------------------------------------------
     def do_POST(self):
@@ -213,10 +216,17 @@ class Handler(BaseHTTPRequestHandler):
             tok = secrets.token_urlsafe(24)
             with LOCK:
                 SESSIONS[tok] = mid
-            return self.redirect("/mypage", headers=[("Set-Cookie", session_cookie(tok))])
+            # [応答層] Set-Cookie を含む応答は保存させない
+            return self.redirect("/mypage", headers=[("Set-Cookie", session_cookie(tok)), *NO_STORE])
         if path == "/logout":
-            # ブラウザの Cookie を消すだけで、サーバー側のセッションは残る（教材用の仮定）
-            return self.redirect("/", headers=[("Set-Cookie", expired_cookie())])
+            # [セッション層] サーバー側のセッションを失効させ、ブラウザ側の Cookie とキャッシュも消させる
+            tok = self.session_token()
+            if tok:
+                with LOCK:
+                    SESSIONS.pop(tok, None)
+            return self.redirect("/", headers=[("Set-Cookie", expired_cookie()),
+                                               ("Clear-Site-Data", '"cache", "cookies", "storage"'),
+                                               *NO_STORE])
         return self.send(404, page("見つかりません", "<h1>404</h1>"), headers=[("Cache-Control", "no-store")])
 
     def log_message(self, fmt, *args):
